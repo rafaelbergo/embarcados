@@ -1,75 +1,79 @@
-/*##############################################################################
-Prof. Paulo Denis Garcez da Luz - 2023/2S
-Desenvolvido para a placa EK-TM4C1294XL utilizando o SDK TivaWare no KEIL
-Programa exemplo de blink(1s) usando apenas 1 led e Periférico SysTick.
-##############################################################################*/
-
-//TivaWare uC: Usado internamente para identificar o uC em alguns .h da TivaWare
 #define PART_TM4C1294NCPDT 1
 
 #include <stdint.h>
 #include <stdbool.h>
 #include "inc/hw_memmap.h"
-#include "driverlib/debug.h"
-#include "driverlib/gpio.h"
 #include "driverlib/sysctl.h"
-#include "driverlib/systick.h"
+#include "FreeRTOS.h"
+#include "task.h"
+#include "queue.h"
+#include "uart.h"
+#include "reles.h"
+#include "pwm.h"
+#include "protocolo.h"
+#include "console.h"
+#include "gatekeeper.h"
+#include "temperatura.h"
+#include "filas.h"
 
-//variável que conta os ticks(1ms) - Volatile não permite o compilador otimizar o código 
-static volatile unsigned int SysTicks;
+uint32_t SystemCoreClock = 16000000;
 
-//Protótipos de funções criadas no programa, código depois do main
-void SetupSystick(void);
-void SysTickIntHandler(void);
+// Filas de mensagens entre as tarefas
+QueueHandle_t filaSensor1 = NULL;  // GateKeeper <-> Temperatura 
+QueueHandle_t filaSensor2 = NULL;  // GateKeeper <-> PWM         
+QueueHandle_t filaReles = NULL;    // GateKeeper <-> Reles
+
+// Handle da tarefa GateKeeper, usado pelas tarefas para avisar a conclusao
+TaskHandle_t tarefaGateKeeper = NULL;
+
+#define PILHA_GATEKEEPER  384
+#define PILHA_TAREFA      256
 
 int main(void)
 {
-  //estado do led
-  bool Led=false;
-  //Configura o clock para utilizar o xtal interno de 16MHz com PLL para 40MHz
-  SysCtlClockFreqSet(SYSCTL_OSC_INT | SYSCTL_USE_PLL | SYSCTL_CFG_VCO_320, 40000000);
-  //habilitar gpio port N
-  SysCtlPeripheralEnable(SYSCTL_PERIPH_GPION);
-  //aguardar o periférico ficar pronto para uso
-  while(!SysCtlPeripheralReady(SYSCTL_PERIPH_GPION)) {/*espera habilitar o port*/}
-  //configura o pin_0 como saída
-  GPIOPinTypeGPIOOutput(GPIO_PORTN_BASE, GPIO_PIN_0);
-  //executa configuração e inicialização do SysTick
-  SetupSystick();
-  //loop infinito
-  while (1)
-        {
-          //se já passou 1000ms = 1s, alterar o estado do led
-          if (SysTicks>=1000)
-             {
-               //zera contagem do SysTick (uso exclusivo para o led)
-               SysTicks=0;
-               //inverte estado do led
-               Led=!Led;
-               //envia o estado do led para o pin 0 do port N
-               GPIOPinWrite(GPIO_PORTN_BASE, GPIO_PIN_0, Led);
-             }
-        }
-}
+  BaseType_t retorno;
+  SystemCoreClock = SysCtlClockFreqSet(SYSCTL_OSC_INT | SYSCTL_USE_PLL | SYSCTL_CFG_VCO_320, 40000000);
 
-//função de tratamento da interrupção do SysTick
-void SysTickIntHandler(void)
-{
-  SysTicks++;
-}
+  UART0_Init(SystemCoreClock);
+  Reles_Init();
+  Init_PWM_Brilho();
+  Protocolo_Init();
+  Console_Inicio();
 
-//função para configurar e inicializar o periférico Systick a 1ms
-void SetupSystick(void)
-{
-  SysTicks=0;
-  //desliga o SysTick para poder configurar
-  SysTickDisable();
-  //clock 40MHz <=> SysTick deve contar 1ms=40k-1 do Systick_Counter - 12 trocas de contexto PP->IRQ - (1T Mov, 1T Movt, 3T LDR, 1T INC ... STR e IRQ->PP já não contabilizam atrasos para a variável)  
-  SysTickPeriodSet(40000-1-12-6);
-  //registra a função de atendimento da interrupção
-  SysTickIntRegister(SysTickIntHandler);
-  //liga o atendimento via interrupção
-  SysTickIntEnable();
-  //liga novamente o SysTick
-  SysTickEnable();
+  filaSensor1 = xQueueCreate(2, sizeof(ProtoMensagem));
+  filaSensor2 = xQueueCreate(2, sizeof(ProtoMensagem));
+  filaReles = xQueueCreate(2, sizeof(ProtoMensagem));
+
+  if ((filaSensor1 == NULL) || (filaSensor2 == NULL) || (filaReles == NULL))
+  {
+    while (1) { }
+  }
+
+  retorno = xTaskCreate(vTaskGateKeeper, "GateKeeper", PILHA_GATEKEEPER, NULL, 3, &tarefaGateKeeper);
+  if (retorno == pdFAIL)
+  {
+    while (1) { }
+  }
+
+  retorno = xTaskCreate(vTaskTemperatura, "Temperatura", PILHA_TAREFA, NULL, 2, NULL);
+  if (retorno == pdFAIL)
+  {
+    while (1) { }
+  }
+
+  retorno = xTaskCreate(vTaskPwm, "PWM", PILHA_TAREFA, NULL, 2, NULL);
+  if (retorno == pdFAIL)
+  {
+    while (1) { }
+  }
+
+  retorno = xTaskCreate(vTaskReles, "Reles", PILHA_TAREFA, NULL, 2, NULL);
+  if (retorno == pdFAIL)
+  {
+    while (1) { }
+  }
+
+  vTaskStartScheduler();
+
+  while (1) { }
 }
